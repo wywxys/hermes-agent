@@ -2,11 +2,15 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, expect, it, vi } from 'vitest'
 
+import { $sessionWorktreesBySession, sessionWorktreeOwnerKey, setSessionWorktrees } from '@/store/session-worktrees'
 import { $subagentsBySession, upsertSubagent } from '@/store/subagents'
+
+import { SubagentSection } from './subagent-section'
 
 import { ComposerStatusStack } from './index'
 
 vi.mock('@/lib/use-enter-animation', () => ({ useEnterAnimation: () => undefined }))
+vi.mock('./subagent-transcript', () => ({ SubagentTranscript: () => null }))
 
 vi.stubGlobal(
   'ResizeObserver',
@@ -20,6 +24,8 @@ vi.stubGlobal(
 afterEach(() => {
   cleanup()
   $subagentsBySession.set({})
+  $sessionWorktreesBySession.set({})
+  vi.restoreAllMocks()
 })
 
 it('shows live work only from the composer session and keeps it hidden after collapse and progress', () => {
@@ -131,4 +137,86 @@ it('reveals a truncated subagent goal on hover without disturbing the row', () =
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('shows the model on live and seeded shelf rows and hides the collapsed header spinner when expanded', () => {
+  upsertSubagent('owner', {
+    goal: 'Audit attachment staging',
+    model: 'anthropic/claude-sonnet-4-6',
+    status: 'running',
+    subagent_id: 'child-model'
+  })
+  upsertSubagent(
+    'owner',
+    { subagent_id: 'child-model', tool_name: 'read_file', tool_preview: 'prompt_attachments.py' },
+    false,
+    'subagent.tool'
+  )
+  upsertSubagent('owner', { subagent_id: 'child-model', text: '(¬■_■) deliberating...' }, false, 'subagent.thinking')
+
+  const { container } = render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <ComposerStatusStack queue={null} sessionId="owner" />
+    </MemoryRouter>
+  )
+
+  const header = screen.getByRole('button', { name: /1 Subagent/ })
+  expect(header.querySelector('[role="status"]')).toBeTruthy()
+
+  fireEvent.click(header)
+  expect(header.querySelector('[role="status"]')).toBeNull()
+
+  const modelEl = container.querySelector('[data-slot="composer-subagent-model"]')
+  expect(modelEl?.textContent).toBe('Sonnet 4.6')
+  expect(modelEl?.getAttribute('title')).toBe('anthropic/claude-sonnet-4-6')
+  expect(screen.getByText('Read File("prompt_attachments.py") · (¬■_■) deliberating...')).toBeTruthy()
+
+  // Seeded rows also surface known models during the 0ms hydration gap.
+  const seeded = render(
+    <SubagentSection
+      defaultCollapsed={false}
+      seedCount={1}
+      seedTasks={[{ goal: 'Seeded task', id: 'seed-1', model: 'openai/gpt-5', startedAt: 0, status: 'running' }]}
+      sessionId={null}
+    />
+  )
+  expect(seeded.container.querySelector('[data-slot="composer-subagent-model"]')?.textContent).toBe('GPT-5')
+})
+
+it('shows neutral quiet age alongside branch once idle and opens detail inline under the selected row', () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(200_000)
+
+  upsertSubagent('owner', { goal: 'First child', model: 'gpt-5', status: 'running', subagent_id: 'child-a' })
+  upsertSubagent(
+    'owner',
+    { subagent_id: 'child-a', tool_name: 'terminal', tool_preview: 'pytest' },
+    false,
+    'subagent.tool'
+  )
+  upsertSubagent('owner', { goal: 'Second child', status: 'running', subagent_id: 'child-b' })
+  setSessionWorktrees(
+    'owner',
+    [{ branch: 'fix/subagent-shelf', path: '/tmp/wt', repo: '/tmp/repo', subagent_id: 'child-a' }],
+    sessionWorktreeOwnerKey('owner')
+  )
+
+  now.mockReturnValue(245_000)
+
+  const { container } = render(
+    <MemoryRouter initialEntries={['/settings']}>
+      <ComposerStatusStack queue={null} sessionId="owner" />
+    </MemoryRouter>
+  )
+
+  fireEvent.click(screen.getByRole('button', { name: /2 Subagents/ }))
+  expect(container.querySelector('[data-slot="composer-subagent-quiet"]')?.textContent).toContain('45s')
+  expect(container.querySelector('[data-slot="composer-subagent-branch"]')?.textContent).toBe('fix/subagent-shelf')
+
+  fireEvent.click(screen.getByRole('button', { name: /First child/ }))
+  const detail = container.querySelector('[data-slot="composer-subagent-detail"]')
+  const rows = Array.from(container.querySelectorAll('[data-slot="composer-subagents"] .status-row'))
+
+  expect(detail).toBeTruthy()
+  expect(rows[0]!.nextElementSibling).toBe(detail)
+  expect(detail!.textContent).toContain('Terminal("pytest")')
 })

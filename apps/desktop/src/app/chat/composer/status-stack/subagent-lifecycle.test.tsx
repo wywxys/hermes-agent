@@ -36,18 +36,15 @@ it('keeps each worker draft while inspecting siblings and removes settled select
   expect(screen.queryByRole('textbox')).toBeNull()
 })
 
-it('measures detail elapsed from worker start rather than first inspection', () => {
+it('measures row elapsed from worker start rather than first inspection', () => {
   const now = vi.spyOn(Date, 'now').mockReturnValue(100000)
   upsertSubagent('parent', { subagent_id: 'timed', goal: 'Timed worker' })
   now.mockReturnValue(117000)
   const { container } = render(<SubagentSection sessionId="parent" />)
   fireEvent.click(screen.getByRole('button', { name: /1 Subagent/ }))
+  expect(container.querySelector('[data-slot="activity-timer"]')?.textContent).toBe('17s')
   fireEvent.click(screen.getByRole('button', { name: /Timed worker/ }))
-  expect(
-    container.querySelector(
-      '[data-slot="composer-subagent-detail"] [data-slot="tool-block"] > button > span:last-child'
-    )?.textContent
-  ).toBe('17s')
+  expect(container.querySelectorAll('[data-slot="activity-timer"]')).toHaveLength(1)
 })
 
 // HADESK-597: the sweeping highlight on a delegated worker's goal competed

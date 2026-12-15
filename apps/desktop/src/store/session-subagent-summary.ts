@@ -17,6 +17,7 @@ import { $subagentsBySession, activeSubagentCount, type SubagentProgress, type S
 export interface SubagentPopoverTask {
   goal: string
   id: string
+  model?: string
   startedAt: number
   status: SubagentStatus
 }
@@ -60,6 +61,7 @@ function sameTasks(a: readonly SubagentPopoverTask[], b: readonly SubagentPopove
       left.id === right.id &&
       left.status === right.status &&
       left.goal === right.goal &&
+      left.model === right.model &&
       left.startedAt === right.startedAt
     )
   })

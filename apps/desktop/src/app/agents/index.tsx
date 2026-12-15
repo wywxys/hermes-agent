@@ -129,8 +129,8 @@ const fmtTokens = (value: number | undefined, a: Translations['agents']) =>
   value ? a.tokens(compactNumber(value)) : ''
 
 // Distinct contract from coarseElapsed: rounds to the second (this ticks live),
-// and hours are unbounded ("25h", never "1d"). Kept local on purpose.
-const fmtAge = (updatedAt: number, nowMs: number, a: Translations['agents']) => {
+// and hours are unbounded ("25h", never "1d").
+export const fmtAge = (updatedAt: number, nowMs: number, a: Translations['agents']) => {
   const s = Math.max(0, Math.round((nowMs - updatedAt) / 1000))
 
   if (s < 2) {
