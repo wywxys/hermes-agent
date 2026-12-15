@@ -17,6 +17,7 @@ from contextlib import contextmanager, suppress
 from typing import Any, Callable, Dict, Generator, Iterator, List, Optional, Sequence, Tuple, TypeGuard, Union
 
 from hermes_cli._subprocess_compat import windows_hide_flags
+from tools.computer_use import cua_backend_driver as _cua_driver
 from tools.computer_use.permissions import _child_env as _sanitized_cua_env
 from tools.computer_use.permissions import stale_tcc_grant_hint
 
@@ -127,8 +128,9 @@ def _mcp_rpc(proc: subprocess.Popen, msg_id: int, method: str, params: Any = Non
     if proc.stdin is None or proc.stdout is None:
         raise RuntimeError(f"cua-driver mcp pipes unavailable for {method!r}")
     payload: Report = {"jsonrpc": "2.0", "id": msg_id, "method": method, **({"params": params} if params is not None else {})}
-    proc.stdin.write(json.dumps(payload) + "\n")
-    proc.stdin.flush()
+    with suppress(OSError):  # child already exited (e.g. contract skew): fall through to its stderr tail
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
     line = proc.stdout.readline()
     if not line:
         tail: list[str] = []
@@ -458,7 +460,8 @@ def run_doctor(driver_cmd: Optional[str] = None, *, include: Sequence[str] = (),
               "  a copy the runtime can execute, then re-run `hermes computer-use doctor`.", file=sys.stderr)
         return 2
     except RuntimeError as e:
-        print(f"cua-driver health_report failed: {e}", file=sys.stderr)
+        skew = _cua_driver.contract_skew_message(e, binary)  # daemon/CLI contract skew (#166851, #170085)
+        print(f"cua-driver health_report failed: {skew or e}", file=sys.stderr)
         return 2
     report = _apply_display_count_guard(report)
     report = _apply_stale_tcc_guard(report)

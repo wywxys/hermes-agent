@@ -11,6 +11,7 @@ import contextlib
 import json
 import logging
 import os
+import tempfile
 import threading
 from typing import Any, Dict, List, Optional
 
@@ -19,6 +20,63 @@ from tools.computer_use import cua_backend_driver as _driver
 from tools.computer_use.cua_backend_parse import _extract_tool_result, _mcp_field, _tool_envelope
 
 logger = logging.getLogger("tools.computer_use.cua_backend")
+
+
+def _flatten_exception(exc: BaseException, _seen: Optional[set[int]] = None) -> list[BaseException]:
+    """Leaf exceptions of *exc*: ``BaseExceptionGroup`` (anyio TaskGroup / asyncio.TaskGroup) members are expanded
+    recursively, so a wrapped ``unhandled errors in a TaskGroup (1 sub-exception)`` yields the real failure (#167020).
+    Cycle-safe; a group with no unvisited leaf members yields itself."""
+    seen = _seen if _seen is not None else set()
+    if id(exc) in seen:
+        return []
+    seen.add(id(exc))
+    members = getattr(exc, "exceptions", None) if isinstance(exc, BaseExceptionGroup) else None
+    if not members:
+        return [exc]
+    leaves = [leaf for member in members for leaf in _flatten_exception(member, seen)]
+    return leaves or [exc]
+
+
+def describe_setup_error(exc: BaseException, stderr_tail: Optional[str] = "", binary: Optional[str] = None) -> str:
+    """Human-readable root cause of a failed MCP startup. Unwraps TaskGroup groups to their leaf errors, and prefers
+    the actionable contract-skew remediation when the leaf text or the child's stderr tail carries cua-driver's
+    ``contract version X does not match SDK Y`` error. Appends the stderr tail when it adds information."""
+    leaves = _flatten_exception(exc)
+    parts = list(dict.fromkeys(f"{type(leaf).__name__}: {leaf}" if str(leaf) else type(leaf).__name__ for leaf in leaves))
+    tail = (stderr_tail or "").strip()
+    skew = _driver.contract_skew_message("\n".join([tail, *parts]), binary)
+    if skew:
+        return skew
+    detail = "; ".join(parts)
+    if tail and tail not in detail:
+        detail += f" (cua-driver stderr: {tail[-500:].strip()})"
+    return detail
+
+
+def _open_errlog() -> Optional[Any]:
+    """Anonymous temp file for MCP child stderr (cross-platform: unlinked on POSIX, O_TEMPORARY on Windows so the
+    OS deletes it on close without re-opening by path). Returns None on OSError so temp-dir issues never block start."""
+    try:
+        return tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _read_stderr_tail(fh: Any, limit: int = 2000) -> str:
+    """Last *limit* chars of the MCP child's captured stderr; empty on any failure.
+    Seeks relative to EOF on buffered streams so a noisy child cannot force an unbounded read."""
+    try:
+        fh.flush()
+        buf = getattr(fh, "buffer", None)
+        if buf is not None:
+            buf.seek(0, os.SEEK_END)
+            max_bytes = max(limit, 0) * 4  # UTF-8 worst case: 4 bytes/char
+            buf.seek(max(0, buf.tell() - max_bytes))
+            return buf.read(max_bytes).decode("utf-8", errors="replace")[-limit:] if limit > 0 else ""
+        fh.seek(0)
+        return (fh.read() or "")[-limit:] if limit > 0 else ""
+    except (OSError, ValueError, UnicodeError, AttributeError):
+        return ""
 
 
 class _AsyncBridge:
@@ -107,6 +165,9 @@ def cli_json(out: str, err: str, name: str) -> Any:
     with contextlib.suppress(json.JSONDecodeError):
         if start != -1:
             return json.loads(out[start:])
+    skew = _driver.contract_skew_message(f"{err}\n{out}")
+    if skew:
+        raise RuntimeError(skew)
     return _NO_JSON
 
 
@@ -197,6 +258,8 @@ class _CuaDriverSession:
     # call_tool. Class-level default: tests that bypass __init__ see healthy.
     # See #74799.
     _timeout_suspect = False
+    _startup_stderr = ""
+    _startup_command: Optional[str] = None
 
     def __init__(self, bridge: _AsyncBridge, embedded_daemon: Optional[Any] = None) -> None:
         self._bridge, self._embedded_daemon, self._session = bridge, embedded_daemon, None
@@ -249,21 +312,35 @@ class _CuaDriverSession:
                 assert driver_cmd is not None
                 (command, args), child_env = _driver._resolve_mcp_invocation(driver_cmd), _cb.cua_driver_child_env()
             _t_manifest = _time.monotonic()
+            self._startup_command = command
             # Telemetry policy first (default: disabled), then strip Hermes secrets.
             params = StdioServerParameters(command=command, args=args, env=_sanitize_subprocess_env(child_env))
-            async with stdio_client(params) as (read, write):
-                self._startup_phase = "mcp-initialize"
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    _t_init = _time.monotonic()
-                    # Capabilities BEFORE exposing the session: the first call sees them.
-                    self._startup_phase = "capability-discovery"
-                    await self._populate_capabilities(session)
-                    self._session, self._startup_phase = session, "ready"
-                    self._ready_event.set()
-                    logger.info("cua-driver session ready in %.1fs (manifest=%.1fs, mcp_init=%.1fs)",
-                                _time.monotonic() - _t0, _t_manifest - _t0, _t_init - _t_manifest)
-                    await self._shutdown_event.wait()
+            # Child stderr goes to a temp file (not the parent's terminal) so a startup failure can report the
+            # driver's own message, e.g. a daemon contract skew, instead of an opaque TaskGroup error.
+            errlog = _open_errlog()
+            try:
+                stdio_cm = stdio_client(params, errlog=errlog) if errlog is not None else stdio_client(params)
+                async with stdio_cm as (read, write):
+                    self._startup_phase = "mcp-initialize"
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        _t_init = _time.monotonic()
+                        # Capabilities BEFORE exposing the session: the first call sees them.
+                        self._startup_phase = "capability-discovery"
+                        await self._populate_capabilities(session)
+                        self._session, self._startup_phase = session, "ready"
+                        self._ready_event.set()
+                        logger.info("cua-driver session ready in %.1fs (manifest=%.1fs, mcp_init=%.1fs)",
+                                    _time.monotonic() - _t0, _t_manifest - _t0, _t_init - _t_manifest)
+                        await self._shutdown_event.wait()
+            except BaseException:
+                if self._startup_phase != "ready" and errlog is not None:
+                    self._startup_stderr = _read_stderr_tail(errlog)
+                raise
+            finally:
+                if errlog is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        errlog.close()
         except BaseException as e:
             # Ordinary errors and anyio CancelledError alike: start() surfaces this.
             self._setup_error = e
@@ -313,6 +390,8 @@ class _CuaDriverSession:
         """Spawn the lifecycle owner and wait for ready. Caller holds self._lock."""
         self._ready_event = threading.Event()
         self._setup_error = self._shutdown_event = None
+        self._startup_stderr = ""
+        self._startup_command = None
         # The future tracks the WHOLE lifecycle; readiness is signalled via _ready_event.
         loop = self._bridge._loop
         if loop is None:
@@ -328,7 +407,10 @@ class _CuaDriverSession:
                 f"{getattr(self, '_startup_phase', 'unknown')}). Run `hermes computer-use doctor` and check "
                 f"{display_hermes_home()}/logs/agent.log for the phase timings.")
         if self._setup_error is not None:
-            raise RuntimeError(f"cua-driver session setup failed: {self._setup_error}") from self._setup_error
+            err = self._setup_error
+            binary = getattr(self, "_startup_command", None) or _driver.resolve_cua_driver_cmd()
+            raise RuntimeError("cua-driver session setup failed: " + describe_setup_error(
+                err, getattr(self, "_startup_stderr", ""), binary)) from err
         self._transport_generation += 1
         if self._transport_generation > 1:
             self._notify_transport_reset()

@@ -27,6 +27,32 @@ _CUA_DRIVER_RUNTIME_CONTRACT_ARGS = {  # key order feeds the "manifest is missin
     "stop": {"--socket"},
 }
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?")
+# Emitted by the cua-driver-rs binary itself (CLI/MCP-proxy client vs a running daemon on the shared socket), e.g.
+# ``invalid daemon response: incompatible daemon: contract version 0.9.0 does not match SDK 0.8.0``. Hermes has no
+# contract check of its own; it only forwards the text (#166851, #170085).
+_CONTRACT_SKEW_RE = re.compile(
+    r"contract version\s+['\"]?v?(?P<daemon>\d+(?:\.\d+)*(?:[-+][\w.+-]+)?)['\"]?"
+    r"\s+does not match SDK\s+(?:(?:contract\s+)?(?:version\s+)?)?['\"]?v?(?P<sdk>\d+(?:\.\d+)*(?:[-+][\w.+-]+)?)['\"]?",
+    re.IGNORECASE,
+)
+
+
+def contract_skew_message(text: Any, binary: Optional[str] = None) -> Optional[str]:
+    """Actionable text when *text* (driver stderr/stdout or an exception string) carries cua-driver's
+    ``contract version X does not match SDK Y`` error, else None. X is the contract of the *running daemon*, Y the
+    SDK of the *client binary* that tried to talk to it, so the fix is to align the two."""
+    match = _CONTRACT_SKEW_RE.search(str(text or ""))
+    if not match:
+        return None
+    daemon, sdk = match.group("daemon").rstrip(".,;:"), match.group("sdk").rstrip(".,;:")
+    bin_label = str(binary).strip() if binary else ""
+    which = f" ({bin_label})" if bin_label else ""
+    return (f"cua-driver contract skew: the running cua-driver daemon speaks contract {daemon} but the cua-driver "
+            f"client{which} was built for SDK contract {sdk}. A daemon from a different cua-driver install is "
+            "probably still holding the shared socket. Fix: stop it (`cua-driver stop`, or quit CuaDriver.app / "
+            "stop your cua-driver systemd/launchd/Windows task) so Hermes can start the pinned version, or point "
+            "HERMES_CUA_DRIVER_CMD at the same cua-driver build as the daemon, then run "
+            "`hermes computer-use install` and `hermes computer-use doctor`.")
 
 
 def _cb():
@@ -168,7 +194,9 @@ def cua_driver_runtime_contract_status(binary: Optional[str] = None) -> dict[str
         except (OSError, subprocess.SubprocessError) as exc:
             result, reason = None, f"manifest check failed: {exc}"
         if result is not None and result.returncode != 0:
-            result, reason = None, (result.stderr or result.stdout or "manifest command failed").strip().splitlines()[-1][:200]
+            raw = f"{result.stderr or ''}\n{result.stdout or ''}"
+            fallback = (result.stderr or "").strip() or (result.stdout or "").strip() or "manifest command failed"
+            result, reason = None, contract_skew_message(raw, resolved) or fallback.splitlines()[-1][:200]
         if result is not None:
             manifest = _json_object(result.stdout or "")
             reason = _manifest_contract_reason(manifest)
