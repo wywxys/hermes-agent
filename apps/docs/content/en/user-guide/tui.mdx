@@ -316,9 +316,12 @@ The TUI, `hermes chat`, the Desktop app and your messaging platforms already sha
 
 ## Reverting to the classic CLI
 
-Launching `hermes` (without `--tui`) stays on the classic CLI by default. To make a machine prefer the TUI, set `display.interface: tui` in `~/.hermes/config.yaml` (persistent) or `HERMES_TUI=1` in your shell profile (per-shell). To go back, set `interface: cli` / unset the env var, or pass `hermes --cli` for a one-off.
+Launching `hermes` (without `--tui`) stays on the classic CLI by default. To make a machine prefer the TUI, set `display.interface: tui` in `~/.hermes/config.yaml` (persistent) or `HERMES_TUI=1` in your shell profile (per-shell). To go back, set `display.interface: cli` / unset `HERMES_TUI`, or pass `hermes --cli` for a one-off.
 
-If the TUI fails to launch (no Node, missing bundle, TTY issue), Hermes prints a diagnostic and falls back — rather than leaving you stuck.
+How Hermes handles non-interactive stdio versus launch failures:
+
+- **Non-interactive stdio (`stdin` or `stdout` is not a TTY)** — when the TUI is selected via an ambient preference (`display.interface: tui` or `HERMES_TUI=1`, without explicit `--tui`), Hermes falls back to the classic CLI automatically so piped commands, scripts, and cron jobs are not hijacked. An explicit `hermes --tui` does not switch to the classic CLI; after runtime and bundle setup succeed, non-TTY `stdin` prints a message and exits with status `0` (while redirected `stdout` with an interactive `stdin` TTY continues launching the TUI).
+- **Missing runtime or workspace** — if Node.js cannot be found (including when automatic tool provisioning is disabled or fails) or a git checkout is missing `ui-tui/` and cannot restore it, Hermes prints recovery instructions (including `hermes --cli` to keep working immediately) and exits with status `1` rather than falling back automatically. (In a source checkout with `ui-tui/` present, a missing `dist/` bundle triggers an automatic build on launch; if that build fails with no previous bundle to fall back on, startup aborts with the build error.) Pass `hermes --cli` (or set `display.interface: cli` / unset `HERMES_TUI`) to run on the classic CLI.
 
 ## See also
 

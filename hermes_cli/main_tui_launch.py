@@ -124,7 +124,8 @@ def _ensure_tui_workspace(tui_dir: Path) -> None:
         "  1. From the Hermes checkout, run `git restore -- ui-tui`\n"
         "  2. Run `pnpm install --frozen-lockfile`\n"
         "  3. Retry `hermes --tui`\n"
-        "If the checkout is still inconsistent, run `hermes update --force`.",
+        "If the checkout is still inconsistent, run `hermes update --force`.\n"
+        "To keep working now, run `hermes --cli`.",
         file=sys.stderr)
     sys.exit(1)
 
@@ -135,8 +136,11 @@ def _tui_node_bin(bin: str) -> str:
         env_node = os.environ.get("HERMES_NODE")
         if env_node and os.path.isfile(env_node) and os.access(env_node, os.X_OK):
             return env_node
-    from pm import ensure
-    path = shutil.which(bin, path=ensure(bin).env["PATH"])
+    from pm import InstallError, ensure
+    try:
+        path = shutil.which(bin, path=ensure(bin).env["PATH"])
+    except InstallError:
+        path = shutil.which(bin)
     if not path:
         print(
             f"Node.js is required for the TUI but `{bin}` was not found. Install it from "
@@ -198,6 +202,15 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool, notices: Optional[list] = None)
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         previous = tui_dir / "dist/entry.js"
         if tui_dev or _tui_force_build() or not previous.is_file():
+            from pm import InstallError
+
+            if isinstance(exc, InstallError):
+                print(
+                    f"Could not prepare the TUI's Node dependencies ({exc}).\n"
+                    "To keep working now, run `hermes --cli`.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             raise
         # An update whose install failed (an unreachable registry, #150031) keeps the previous
         # trees and bundle. Nothing pins a TUI build to its backend: like a TUI left open across

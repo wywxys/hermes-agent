@@ -244,9 +244,12 @@ TUI 附带有主见的按区块默认值，将轮次以实时转录形式流式�
 
 ## 回退到 Classic CLI
 
-不带 `--tui` 启动 `hermes` 将继续使用 classic CLI。若要让某台机器默认使用 TUI，在 shell profile 中设置 `HERMES_TUI=1`。若要回退，取消设置即可。
+默认情况下，不带 `--tui` 启动 `hermes` 会继续使用 classic CLI。若要让某台机器默认偏好 TUI，可在 `~/.hermes/config.yaml` 中设置 `display.interface: tui`（持久生效），或在 shell profile 中设置 `HERMES_TUI=1`（按 shell 生效）。若要回退，可将 `display.interface` 设回 `cli` / 取消设置 `HERMES_TUI`，或传入 `hermes --cli` 进行单次回退。
 
-如果 TUI 启动失败（无 Node、缺少 bundle、TTY 问题），Hermes 会打印诊断信息并回退——而不是让你陷入困境。
+非交互式标准 I/O 与启动失败的处理方式有所区别：
+
+- **非交互式标准 I/O（`stdin` 或 `stdout` 不是 TTY）** — 当 TUI 是通过环境偏好启用的（`display.interface: tui` 或 `HERMES_TUI=1`，且未显式传入 `--tui`），Hermes 会自动回退到 classic CLI，以免管道命令、脚本和 cron 任务被劫持。显式运行的 `hermes --tui` 不会切换到 classic CLI；在运行时和 bundle 准备成功后，非 TTY 的 `stdin` 会打印提示并以退出码 `0` 退出（而 `stdin` 为交互式 TTY 但 `stdout` 被重定向时仍会继续启动 TUI）。
+- **缺少运行时或工作区** — 如果找不到 Node.js（包括自动工具配置被禁用或失败的情况），或 git 检出缺少 `ui-tui/` 且无法自动恢复，Hermes 会打印恢复步骤（其中包括立即使用 `hermes --cli` 继续工作）并以退出码 `1` 退出，而不会自动回退。（在包含 `ui-tui/` 的源码检出中，缺少 `dist/` bundle 会在启动时触发自动构建；若该构建失败且没有先前的 bundle 可供回退，启动会带着构建错误中止。）请传入 `hermes --cli`（或将 `display.interface` 设为 `cli` / 取消设置 `HERMES_TUI`）以在 classic CLI 中运行。
 
 ## 另请参阅
 
