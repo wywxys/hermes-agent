@@ -410,10 +410,31 @@ def _probe_ollama(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> O
     return query_ollama_supports_vision(model, base_url, api_key=api_key)
 
 
+def _custom_endpoint_capability(provider: str, model: str, cfg: Optional[dict[str, Any]], key: str) -> Optional[bool]:
+    """``supports_*`` a custom endpoint's own ``/models`` lists for *model*; None for any other
+    provider, an unset base URL, or an endpoint that does not say. Lower precedence than config."""
+    if _canonical_provider(provider) != "custom" and not _clean_str(provider).lower().startswith("custom:"):
+        return None
+    base_url = _resolve_inference_base_url(cfg, provider)
+    if not base_url:
+        return None
+    from agent.model_metadata import get_endpoint_model_capabilities
+
+    caps = get_endpoint_model_capabilities(model, base_url, api_key=_resolve_inference_api_key(cfg, provider))
+    verdict = caps.get(key) if caps else None
+    return verdict if isinstance(verdict, bool) else None
+
+
+def _probe_custom_endpoint(provider: str, model: str, cfg: Optional[dict[str, Any]]) -> Optional[bool]:
+    """Custom-provider ``/v1/models`` vision verdict (``architecture.input_modalities`` / ``capabilities.vision``)."""
+    return _custom_endpoint_capability(provider, model, cfg, "supports_vision")
+
+
 # Capability probes after the config override, in priority order; each returns
 # True/False or None (unknown → next probe). Exceptions are logged and treated as None.
 _VISION_PROBES: tuple[tuple[str, Callable[..., Optional[bool]]], ...] = (
     ("managed-runtime caps lookup", _probe_managed_runtime),
+    ("custom endpoint /models lookup", _probe_custom_endpoint),
     ("caps lookup", _probe_models_dev),
     ("nous catalog lookup", _probe_nous_catalog),
     ("ollama vision probe", _probe_ollama),

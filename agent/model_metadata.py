@@ -890,7 +890,7 @@ def _extract_pricing(payload: dict[str, Any]) -> dict[str, Any]:
         pricing: dict[str, Any] = {}
         for target, aliases in alias_map.items():
             for alias in aliases:
-                if alias in normalized and normalized[alias] not in {None, ""}:
+                if alias in normalized and not isinstance(normalized[alias], (list, tuple, dict)) and normalized[alias] not in {None, ""}:
                     pricing[target] = normalized[alias]
                     break
         if pricing:
@@ -957,7 +957,49 @@ def fetch_model_metadata(force_refresh: bool = False) -> dict[str, dict[str, Any
 def _endpoint_model_entry(model: dict[str, Any], model_id: str, context_length: Optional[int]) -> dict[str, Any]:
     """Cache entry for one ``/models`` item; optional keys are set only when known."""
     optional = (("context_length", context_length), ("max_completion_tokens", _extract_first_int(model, _MAX_COMPLETION_KEYS)), ("pricing", _extract_pricing(model) or None))
-    return {"name": model.get("name", model_id), **{k: v for k, v in optional if v is not None}}
+    return {"name": model.get("name", model_id), **{k: v for k, v in optional if v is not None}, **_extract_endpoint_capabilities(model)}
+
+
+_CAPABILITY_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})  # mirrors reasoning_effort.OPENAI_COMPAT_WIRE_EFFORTS
+
+
+def _extract_endpoint_capabilities(model: dict[str, Any]) -> dict[str, Any]:
+    """Capability keys of one ``/models`` item (``architecture.input_modalities`` / ``input``,
+    ``capabilities.{vision,audio,video,reasoning_efforts}``, ``reasoning.supported_efforts``).
+
+    Only known keys are returned; malformed values are ignored. A strict-bool
+    ``capabilities.<kind>`` wins over the modality list.
+    """
+    out: dict[str, Any] = {}
+    arch = model.get("architecture")
+    raw_mods = arch.get("input_modalities") if isinstance(arch, dict) else None
+    if not isinstance(raw_mods, (list, tuple)):
+        raw_mods = model.get("input")
+    mods = tuple(dict.fromkeys(m.strip().lower() for m in raw_mods if isinstance(m, str) and m.strip())) if isinstance(raw_mods, (list, tuple)) else ()
+    caps = model.get("capabilities")
+    caps = caps if isinstance(caps, dict) else {}
+    if mods:
+        out["input_modalities"] = mods
+    for kind, modality in (("vision", "image"), ("audio", "audio"), ("video", "video")):
+        flag = caps.get(kind)
+        if isinstance(flag, bool):
+            out[f"supports_{kind}"] = flag
+        elif mods:
+            out[f"supports_{kind}"] = modality in mods
+    # PDF: strict-bool ``capabilities.pdf``, else the modality list when non-empty, else unknown (absent).
+    if isinstance(caps.get("pdf"), bool):
+        out["supports_pdf"] = caps["pdf"]
+    elif mods:
+        out["supports_pdf"] = "pdf" in mods
+    reasoning = model.get("reasoning")
+    raw_efforts = caps.get("reasoning_efforts")
+    if not isinstance(raw_efforts, (list, tuple)):
+        raw_efforts = reasoning.get("supported_efforts") if isinstance(reasoning, dict) else None
+    if isinstance(raw_efforts, (list, tuple)):
+        efforts = tuple(dict.fromkeys(e for e in (x.strip().lower() for x in raw_efforts if isinstance(x, str)) if e in _CAPABILITY_EFFORTS))
+        if efforts:
+            out["reasoning_efforts"] = efforts
+    return out
 
 
 def _lmstudio_loaded_context(model: dict[str, Any]) -> Optional[int]:
@@ -1067,6 +1109,39 @@ def _resolve_endpoint_context_length(model: str, base_url: str, api_key: str = "
         matched = next((entry for key, entry in endpoint_metadata.items() if model in key or key in model), None)
     context_length = matched.get("context_length") if matched else None
     return context_length if isinstance(context_length, int) else None
+
+
+@model_metadata_http.offline_skip()
+def get_endpoint_model_capabilities(model: str, base_url: str, api_key: object = None) -> Optional[dict[str, Any]]:
+    """Capabilities a custom endpoint's ``/models`` lists for *model*, else None.
+
+    Reuses :func:`fetch_endpoint_model_metadata`'s cached response (no extra HTTP call). Keys:
+    ``input_modalities`` / ``reasoning_efforts`` (tuples) and ``supports_vision`` /
+    ``supports_audio`` / ``supports_video`` / ``supports_pdf`` (bool); absent when the endpoint does not say.
+    None when the endpoint is not custom, is unreachable, or lists nothing for the model.
+    """
+    if not model or not base_url or not _is_custom_endpoint(base_url):
+        return None
+    try:
+        endpoint_metadata = fetch_endpoint_model_metadata(base_url, api_key=api_key if api_key is not None else "")
+    except Exception as exc:
+        logger.debug("Endpoint capability lookup failed for %s@%s: %s", model, base_url, exc)
+        return None
+    # Exact id/alias only: a substring guess could hand one model's modalities to another.
+    matched = endpoint_metadata.get(model)
+    if matched is None:
+        matched = next((e for k, e in endpoint_metadata.items() if k.lower() == model.lower()), None)
+    if not isinstance(matched, dict):
+        return None
+    caps: dict[str, Any] = {}
+    for key in ("input_modalities", "reasoning_efforts"):
+        value = matched.get(key)
+        if isinstance(value, (list, tuple)) and value and all(isinstance(v, str) for v in value):
+            caps[key] = tuple(value)  # the disk memo round-trips tuples as lists
+    for key in ("supports_vision", "supports_audio", "supports_video", "supports_pdf"):
+        if isinstance(matched.get(key), bool):
+            caps[key] = matched[key]
+    return caps or None
 
 
 def _get_context_cache_path() -> Path:

@@ -132,6 +132,11 @@ def lookup_supports_video(provider: str, model: str, cfg: Optional[dict[str, Any
     return _lookup_supports("video", provider, model, cfg, requested_provider)
 
 
+def lookup_supports_pdf(provider: str, model: str, cfg: Optional[dict[str, Any]] = None, *, requested_provider: str = "") -> Optional[bool]:
+    """True/False when the route is known to take (or not take) PDF ``file`` parts, None when unknown."""
+    return _lookup_supports("pdf", provider, model, cfg, requested_provider)
+
+
 def _lookup_supports(kind: str, provider: str, model: str, cfg: Optional[dict[str, Any]], requested_provider: str) -> Optional[bool]:
     """Order: config ``supports_<kind>`` (``model.``, ``providers.<p>.models.<m>.``, legacy
     ``custom_providers``) → the Nous Portal catalog for ``nous`` → models.dev.
@@ -146,15 +151,22 @@ def _lookup_supports(kind: str, provider: str, model: str, cfg: Optional[dict[st
     canonical = ir._canonical_provider(provider)
     if not canonical or not model:
         return None
-    if canonical == "nous":
+    if canonical == "nous" and kind != "pdf":
         from hermes_cli.models_reasoning_caps import nous_model_accepts
 
         return nous_model_accepts(model, kind, allow_fetch=True)
+    endpoint_verdict = ir._custom_endpoint_capability(provider, model, cfg, f"supports_{kind}")
+    if endpoint_verdict is not None:
+        return endpoint_verdict
     from agent.model_metadata import strip_codex_context_variant_suffix
     from agent.models_dev import get_model_info
 
     info = get_model_info(canonical, strip_codex_context_variant_suffix(model) if canonical == "openai-codex" else model)
-    return None if info is None else info.supports_audio_input() if kind == "audio" else info.supports_video_input()
+    if info is None:
+        return None
+    if kind == "pdf":  # models.dev without any modality list says nothing; only a real list can rule PDF out
+        return info.supports_pdf() if info.input_modalities else None
+    return info.supports_audio_input() if kind == "audio" else info.supports_video_input()
 
 
 def decide_media_input_mode(
@@ -564,6 +576,19 @@ def audio_parts_seconds(parts: list, digest_of: Optional[Callable[[Any], str]] =
     return out
 
 
+_AUDIO_MIME_FORMATS = {
+    "audio/wav": "wav", "audio/wave": "wav", "audio/x-wav": "wav", "audio/vnd.wave": "wav",
+    "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mpeg3": "mp3", "audio/x-mpeg-3": "mp3",
+}
+
+
+def _data_uri_audio_format(url: str) -> str:
+    """Format of an ``audio_url`` data URI from its MIME: ``wav`` / ``mp3`` for those MIMEs, else the
+    MIME subtype (``ogg``, ``flac``, ...), never a guessed ``mp3``. Used only to size the payload."""
+    mime = url[5:].split(";", 1)[0].split(",", 1)[0].strip().lower() if url.startswith("data:") else ""
+    return _AUDIO_MIME_FORMATS.get(mime) or mime.removeprefix("audio/").removeprefix("x-")
+
+
 def _audio_payload(part: Any) -> tuple[str, str]:
     """``(base64 data, format)`` of an audio part in either wire shape; ``("", "")`` otherwise."""
     if not isinstance(part, dict):
@@ -573,7 +598,7 @@ def _audio_payload(part: Any) -> tuple[str, str]:
         return str(payload.get("data") or ""), str(payload.get("format") or "")
     url = part.get("audio_url")
     if isinstance(url, str):
-        return url.split(",", 1)[-1], "wav" if url.startswith("data:audio/wav") else "mp3"
+        return url.split(",", 1)[-1], _data_uri_audio_format(url)
     return "", ""
 
 
@@ -700,6 +725,8 @@ def _estimated_bytes_per_second(data: str, fmt: str) -> int:
             rate = int.from_bytes(head[28:32], "little")
             return rate if rate > 0 else fallback
         return fallback
+    if fmt not in ("mp3", ""):  # ogg / flac / m4a ...: no MP3 frame header to read
+        return fallback
     pos = 0
     if head[:3] == b"ID3" and len(head) >= 10:  # skip an ID3v2 tag (syncsafe size)
         pos = 10 + sum((b & 0x7F) << (7 * (3 - i)) for i, b in enumerate(head[6:10]))
@@ -757,6 +784,7 @@ __all__ = [
     "frames_digest",
     "known_audio_part_seconds",
     "lookup_supports_audio",
+    "lookup_supports_pdf",
     "lookup_supports_video",
     "media_duration_label",
     "media_kind",

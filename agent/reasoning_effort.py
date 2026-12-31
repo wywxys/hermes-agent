@@ -378,7 +378,24 @@ def explicit_route_efforts(
     from hermes_cli.local_runtime.capabilities import managed_reasoning_efforts
     local = managed_reasoning_efforts(provider or "", base_url or "", model or "")
     # llama-server turns thinking off for ``none`` itself, so a chat template never sees that level.
-    return ("none", *local) if local else ()
+    if local:
+        return ("none", *local)
+    endpoint = _endpoint_declared_efforts(provider, model, base_url)
+    return ("none", *(lv for lv in endpoint if lv != "none")) if endpoint else ()
+
+
+def _endpoint_declared_efforts(provider: Optional[str], model: Optional[str], base_url: Optional[str]) -> tuple[str, ...]:
+    """``reasoning_efforts`` a custom provider's own ``/models`` lists for *model*, else ``()``.
+    Below every config declaration and the managed catalog; any failure is ``()``."""
+    if (provider or "").strip().lower() != "custom" or not base_url or not model:
+        return ()
+    try:
+        from agent.model_metadata import get_endpoint_model_capabilities
+        caps = get_endpoint_model_capabilities(model, base_url)
+    except Exception:
+        logging.getLogger(__name__).debug("endpoint reasoning_efforts lookup failed for %s", model, exc_info=True)
+        return ()
+    return _normalize_declared_efforts((caps or {}).get("reasoning_efforts"))
 
 
 def offered_effort_levels(

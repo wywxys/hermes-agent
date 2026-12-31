@@ -180,3 +180,24 @@ def test_video_goes_to_a_seeing_main_model_even_with_an_auxiliary_vision_backend
     cfg = {"auxiliary": {"vision": {"provider": "nous", "model": "google/gemini-3.8-flash"}}}
     assert image_routing.decide_image_input_mode("openai-api", "gpt-6.3-astra", cfg) == "text"
     assert decide_media_input_mode("video", "openai-api", "gpt-6.3-astra", cfg, api_mode="codex_responses") == "native"
+
+
+@pytest.mark.parametrize("mime,fmt", [
+    ("audio/wav", "wav"), ("audio/wave", "wav"), ("audio/x-wav", "wav"), ("audio/mpeg", "mp3"), ("audio/mp3", "mp3"),
+    ("audio/ogg", "ogg"), ("audio/flac", "flac"), ("audio/webm", "webm"), ("audio/x-m4a", "m4a"),
+])
+def test_audio_url_data_uri_format_follows_mime(mime, fmt):
+    part = {"type": "input_audio", "audio_url": f"data:{mime};base64,QUJD"}
+    assert mi._audio_payload(part) == ("QUJD", fmt)
+
+
+def test_audio_url_ogg_is_not_sized_as_mp3():
+    import base64
+
+    mp3_like = base64.b64encode(b"\xff\xfb\x90\x00" * 4000).decode("ascii")  # would parse as a 128 kbps MP3 frame
+    as_mp3 = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64," + mp3_like}
+    as_ogg = {"type": "input_audio", "audio_url": "data:audio/ogg;base64," + mp3_like}
+    assert mi._audio_payload(as_ogg)[1] == "ogg"
+    assert mi._estimated_bytes_per_second(mp3_like, "ogg") == 8_000
+    assert mi._estimated_bytes_per_second(mp3_like, "mp3") == 16_000
+    assert mi.audio_part_seconds_estimate(as_mp3) != mi.audio_part_seconds_estimate(as_ogg)

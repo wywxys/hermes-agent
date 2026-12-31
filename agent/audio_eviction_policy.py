@@ -44,9 +44,11 @@ AUDIO_RETIRE_LOW_WATERMARK = 0.5
 
 RETIRED = "an earlier clip was removed to stay under the request's audio limit"
 UNSUPPORTED = "this model does not take audio input"
+PDF_UNSUPPORTED = "this model does not take PDF file input"
 COMPACTED = "removed at context compaction"
 
 _TEXT_TYPES = frozenset({"text", "input_text"})
+_PDF_PART_TYPES = frozenset({"file", "input_file"})
 _IMAGE_TYPES = frozenset({"image_url", "input_image", "image"})
 
 
@@ -62,6 +64,49 @@ def video_marker(reason: str, path: str) -> dict[str, str]:
 
 def _is_audio(part: Any) -> bool:
     return isinstance(part, dict) and part.get("type") in AUDIO_PART_TYPES
+
+
+def pdf_marker(reason: str, name: Optional[str] = None) -> dict[str, str]:
+    """``[document omitted: <reason>; file <name>]`` as a text part (the name clause only when known)."""
+    where = f"; file {name}" if name else ""
+    return {"type": "text", "text": f"[document omitted: {reason}{where}]"}
+
+
+def _is_pdf_file(part: Any) -> bool:
+    """A Chat Completions ``file`` / Responses ``input_file`` part carrying a PDF (data URI, filename or MIME)."""
+    if not isinstance(part, dict) or part.get("type") not in _PDF_PART_TYPES:
+        return False
+    inner = part.get("file") if isinstance(part.get("file"), dict) else part
+    data = inner.get("file_data")
+    name = inner.get("filename")
+    url = inner.get("file_url")
+    if isinstance(data, str) and data[:30].lower().startswith("data:application/pdf"):
+        return True
+    return any(isinstance(v, str) and v.lower().split("?", 1)[0].endswith(".pdf") for v in (name, url))
+
+
+def _pdf_name(part: dict) -> Optional[str]:
+    inner = part.get("file") if isinstance(part.get("file"), dict) else part
+    name = inner.get("filename")
+    return name if isinstance(name, str) and name else None
+
+
+def strip_pdf_parts(api_messages: list, reason: str = PDF_UNSUPPORTED) -> tuple[list, int]:
+    """Every PDF ``file`` part replaced by a text marker; input messages are never mutated."""
+    out = list(api_messages)
+    changed = 0
+    for i, msg in enumerate(api_messages):
+        parts = _parts(msg)
+        if not parts or not any(_is_pdf_file(p) for p in parts):
+            continue
+        new_parts = [pdf_marker(reason, _pdf_name(p)) if _is_pdf_file(p) else p for p in parts]
+        changed += sum(_is_pdf_file(p) for p in parts)
+        out[i] = _with_parts(msg, new_parts)
+    return out, changed
+
+
+def has_pdf_parts(api_messages: Any) -> bool:
+    return isinstance(api_messages, list) and any(_is_pdf_file(p) for m in api_messages for p in (_parts(m) or ()))
 
 
 def _text(part: Any) -> Optional[str]:
@@ -227,6 +272,7 @@ def prepare_audio_for_route(agent: Any, api_messages: list) -> list:
     """The send seam: strip audio (and, for a route without vision, video groups) when the active
     route cannot take them, else retire the oldest audio past the request budget. Fail-open."""
     agent._native_video_sent = False  # describes this request only; ``attach_native_videos`` sets it
+    api_messages = _strip_unsupported_pdfs(agent, api_messages)
     if not has_audio_or_video(api_messages):
         agent._media_digests = None
         return api_messages
@@ -235,6 +281,25 @@ def prepare_audio_for_route(agent: Any, api_messages: list) -> list:
     except Exception:
         agent._native_video_sent = False
         logger.warning("audio route preparation failed; sending messages unchanged", exc_info=True)
+        return api_messages
+
+
+def _strip_unsupported_pdfs(agent: Any, api_messages: list) -> list:
+    """PDF ``file`` parts replaced by a marker only when the route is KNOWN not to take them
+    (``supports_pdf is False``); unknown (None) leaves them alone. Fail-open."""
+    if not has_pdf_parts(api_messages):
+        return api_messages
+    try:
+        from agent.media_input import lookup_supports_pdf
+        from hermes_cli.config import load_config_readonly
+
+        verdict = lookup_supports_pdf(
+            (getattr(agent, "provider", "") or "").strip(), (getattr(agent, "model", "") or "").strip(),
+            load_config_readonly(), requested_provider=getattr(agent, "requested_provider", "") or "",
+        )
+        return strip_pdf_parts(api_messages)[0] if verdict is False else api_messages
+    except Exception:
+        logger.warning("PDF route preparation failed; sending messages unchanged", exc_info=True)
         return api_messages
 
 
@@ -318,6 +383,6 @@ __all__ = [
     "audio_marker", "audio_part_context_tokens", "audio_part_paths", "audio_part_seconds", "collapse_video_groups",
     "decoded_audio_bytes",
     "has_audio_or_video", "is_audio_too_large_error", "outbound_audio_budget_seconds", "outbound_retired_audio_keys",
-    "prepare_audio_for_route", "recover_audio_too_large", "retire_outbound_audio", "strip_audio_parts",
+    "prepare_audio_for_route", "recover_audio_too_large", "retire_outbound_audio", "strip_audio_parts", "strip_pdf_parts", "has_pdf_parts", "pdf_marker",
     "strip_stale_audio_and_video",
 ]
